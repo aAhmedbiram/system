@@ -13,6 +13,32 @@ document.addEventListener("DOMContentLoaded", () => {
 
     let currentLead = null;
     let isSubmitting = false;
+    let fixedFeeAutofilled = false;
+
+    const fixedPackageFees = {
+        "14 months - 2900 egp": 2900,
+        "14 months - 3500 egp": 3500
+    };
+
+    function syncMembershipFee() {
+        const packageInput = document.getElementById("membershipPackages");
+        const feeInput = document.getElementById("membershipFees");
+        const normalizedPackage = packageInput.value.trim().toLowerCase().replace(/\s+/g, " ");
+        const fixedFee = fixedPackageFees[normalizedPackage];
+
+        if (fixedFee !== undefined) {
+            feeInput.value = String(fixedFee);
+            feeInput.readOnly = true;
+            fixedFeeAutofilled = true;
+            return;
+        }
+
+        if (fixedFeeAutofilled) {
+            feeInput.value = "";
+            fixedFeeAutofilled = false;
+        }
+        feeInput.readOnly = false;
+    }
 
     function apiFetch(url, options) {
         if (window.CRM && typeof window.CRM.apiFetch === "function") {
@@ -93,6 +119,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     loadLead();
+    document.getElementById("membershipPackages").addEventListener("input", syncMembershipFee);
+    syncMembershipFee();
 
     convertForm.addEventListener("submit", (e) => {
         e.preventDefault();

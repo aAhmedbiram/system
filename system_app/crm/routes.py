@@ -508,6 +508,10 @@ def convert_lead_route(lead_id):
     data = request.get_json(silent=True) or {}
     try:
         res = services.convert_lead(current_user, lead_id, data)
+        # CRM conversion creates the subscription invoice inside the service
+        # transaction; clear the dashboard revenue cache only after success.
+        from system_app.app import invalidate_revenue_cache
+        invalidate_revenue_cache()
         return jsonify(res), 200
     except ValueError as e:
         return jsonify({"error": "invalid_input", "message": str(e)}), 400

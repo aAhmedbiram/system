@@ -1,5 +1,18 @@
 from datetime import datetime, timedelta
+import re
 import pytz
+
+
+# These values are deliberately distinct package identifiers.  The server uses
+# them as the source of truth for both duration and price; the forms expose the
+# same values as employee-facing choices.
+MEMBERSHIP_PACKAGE_14_MONTHS_2900 = "14 Months - 2900 EGP"
+MEMBERSHIP_PACKAGE_14_MONTHS_3500 = "14 Months - 3500 EGP"
+
+_FIXED_PRICE_PACKAGES = {
+    MEMBERSHIP_PACKAGE_14_MONTHS_2900.lower(): 2900.0,
+    MEMBERSHIP_PACKAGE_14_MONTHS_3500.lower(): 3500.0,
+}
 
 def get_cairo_date():
     """Returns the current date in Africa/Cairo (with DST)"""
@@ -39,13 +52,47 @@ def calculate_end_date(start_date, duration_str):
         return None
 
 
+def membership_duration_months(package_name):
+    """Return the membership duration in months without changing old values.
+
+    Package strings are stored as text in the legacy schema, so this parser is
+    intentionally tolerant.  In particular, old ``2 years`` records continue
+    to mean 24 months while the two new 14-month identifiers stay distinct.
+    """
+    if not package_name:
+        return 0
+
+    package_lower = " ".join(str(package_name).strip().lower().split())
+    if package_lower in _FIXED_PRICE_PACKAGES:
+        return 14
+
+    year_match = re.match(r"^(\d+)\s*years?\b", package_lower)
+    if year_match:
+        return int(year_match.group(1)) * 12
+
+    month_match = re.match(r"^(\d+)\s*(?:months?|mos?|mo)\b", package_lower)
+    if month_match:
+        return int(month_match.group(1))
+
+    # Preserve the previous fallback for legacy/custom values beginning with
+    # a numeric duration.
+    first_token = package_lower.split(maxsplit=1)[0] if package_lower else ""
+    try:
+        return int(first_token)
+    except (TypeError, ValueError):
+        return 0
+
+
 def membership_fees(package_name):
     """Returns price as float always. Supports various formats like '1 year', '12 Months', etc."""
     if not package_name:
         return 0.0
     
     package_name = package_name.strip()
-    package_lower = package_name.lower()
+    package_lower = " ".join(package_name.lower().split())
+
+    if package_lower in _FIXED_PRICE_PACKAGES:
+        return _FIXED_PRICE_PACKAGES[package_lower]
     
     # Normalize common variations
     fees_map = {
@@ -96,6 +143,19 @@ def membership_fees(package_name):
     return 0.0
 
 
+def resolve_membership_fees(package_name, supplied_fees=None):
+    """Resolve the saved fee, keeping fixed-price package choices canonical.
+
+    CRM retains a manual fee field for ordinary/legacy packages.  The two
+    fixed-price 14-month packages must never be overridden by that field.
+    """
+    if " ".join(str(package_name or "").strip().lower().split()) in _FIXED_PRICE_PACKAGES:
+        return membership_fees(package_name)
+    if supplied_fees is None:
+        return membership_fees(package_name)
+    return float(supplied_fees)
+
+
 def compare_dates(end_date_str):
     """VAL or EX or 'Unknown' using Cairo timezone"""
     if not end_date_str:
@@ -116,6 +176,9 @@ def calculate_invitations(package_name):
     
     package_name = package_name.strip()
     package_lower = package_name.lower()
+
+    if " ".join(package_lower.split()) in _FIXED_PRICE_PACKAGES:
+        return 14
     
     # Handle "year" format (1 year = 12 months = 12 invitations)
     if 'year' in package_lower:

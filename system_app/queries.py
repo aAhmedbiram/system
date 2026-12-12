@@ -9,7 +9,7 @@ from psycopg2.extras import RealDictCursor
 from psycopg2 import IntegrityError, OperationalError, InterfaceError
 from psycopg2 import pool
 from datetime import date, datetime
-from .func import get_cairo_date
+from .func import get_cairo_date, get_cairo_now
 import threading
 
 # === Read DATABASE_URL ===
@@ -474,6 +474,7 @@ def create_table():
             cr.execute('CREATE INDEX IF NOT EXISTS idx_members_phone ON members(phone)')
             cr.execute('CREATE INDEX IF NOT EXISTS idx_members_email ON members(email)')
             cr.execute('CREATE INDEX IF NOT EXISTS idx_members_id ON members(id)')
+            cr.execute('CREATE INDEX IF NOT EXISTS idx_invoices_invoice_time ON invoices(invoice_time)')
 
             # Indexes for CRM module (Phase 1A)
             cr.execute('CREATE INDEX IF NOT EXISTS idx_crm_leads_member_id ON crm_leads(member_id)')
@@ -648,6 +649,149 @@ def query_db(query, args=(), one=False, commit=False):
                         conn.close()
                     except Exception:
                         pass
+
+
+# === Shared membership statistics ===
+def get_active_members_count(as_of_date=None):
+    """Count memberships active on the Cairo business date.
+
+    ``members.end_date`` is legacy text, so the same validation and date
+    extraction must be used by every page that presents the active-member
+    count.  The caller may provide a date for deterministic tests; otherwise
+    the business date is taken from Africa/Cairo.
+    """
+    business_date = as_of_date or get_cairo_date()
+    result = query_db(
+        """
+        SELECT COUNT(*) AS count
+        FROM members
+        WHERE end_date IS NOT NULL
+          AND end_date <> ''
+          AND LENGTH(TRIM(end_date)) >= 10
+          AND SUBSTRING(TRIM(end_date), 1, 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+          AND CAST(SUBSTRING(TRIM(end_date), 1, 10) AS DATE) >= %s
+        """,
+        (business_date,),
+        one=True,
+    )
+    return int(result['count']) if result else 0
+
+
+def get_new_members_count(year=None, month=None):
+    """Count members first registered during a Cairo calendar month.
+
+    The members table has no creation timestamp.  Both supported creation
+    paths write a ``new_member`` invoice with ``invoice_time`` at registration,
+    so the earliest such timestamp per member is the authoritative fallback.
+    Renewal/reactivation invoices are intentionally excluded, and grouping by
+    member_id ensures a member is counted once even if bad historical data has
+    more than one new-member invoice.
+    """
+    if not year or not month:
+        business_date = get_cairo_date()
+        year = business_date.year
+        month = business_date.month
+
+    month_start = datetime(int(year), int(month), 1)
+    if int(month) == 12:
+        next_month_start = datetime(int(year) + 1, 1, 1)
+    else:
+        next_month_start = datetime(int(year), int(month) + 1, 1)
+
+    result = query_db(
+        """
+        SELECT COUNT(*) AS count
+        FROM (
+            SELECT member_id, MIN(invoice_time) AS first_new_member_time
+            FROM invoices
+            WHERE invoice_type = 'new_member'
+              AND member_id IS NOT NULL
+              AND invoice_time IS NOT NULL
+            GROUP BY member_id
+        ) AS first_new_member_invoice
+        WHERE first_new_member_time >= %s
+          AND first_new_member_time < %s
+        """,
+        (month_start, next_month_start),
+        one=True,
+    )
+    return int(result['count']) if result else 0
+
+
+def get_renewed_members_count(year=None, month=None):
+    """Count distinct existing members renewed or reactivated in a Cairo month.
+
+    A renewal can leave evidence in more than one table: a renewal invoice,
+    ``renewal_logs`` and/or a ``starting_date`` entry in ``member_logs``.  The
+    UNION collapses those sources to one member.  A member whose first
+    ``new_member`` invoice is in this month is still a first registration, not
+    a renewal, even if an incidental starting-date log exists.
+    """
+    if not year or not month:
+        business_date = get_cairo_date()
+        year = business_date.year
+        month = business_date.month
+
+    month_start = datetime(int(year), int(month), 1)
+    if int(month) == 12:
+        next_month_start = datetime(int(year) + 1, 1, 1)
+    else:
+        next_month_start = datetime(int(year), int(month) + 1, 1)
+
+    result = query_db(
+        """
+        SELECT COUNT(*) AS count
+        FROM (
+            WITH first_new_member AS (
+                SELECT member_id, MIN(invoice_time) AS first_new_member_time
+                FROM invoices
+                WHERE invoice_type = 'new_member'
+                  AND member_id IS NOT NULL
+                  AND invoice_time IS NOT NULL
+                GROUP BY member_id
+            ), explicit_renewal_events AS (
+                SELECT member_id
+                FROM invoices
+                WHERE invoice_type = 'renewal'
+                  AND member_id IS NOT NULL
+                  AND invoice_time >= %s
+                  AND invoice_time < %s
+                UNION
+                SELECT member_id
+                FROM renewal_logs
+                WHERE member_id IS NOT NULL
+                  AND renewal_time >= %s
+                  AND renewal_time < %s
+            ), starting_date_events AS (
+                SELECT l.member_id
+                FROM member_logs l
+                LEFT JOIN first_new_member n ON n.member_id = l.member_id
+                WHERE l.member_id IS NOT NULL
+                  AND l.field_name = 'starting_date'
+                  AND l.edit_time >= %s
+                  AND l.edit_time < %s
+                  AND (
+                      n.member_id IS NULL
+                      OR n.first_new_member_time < %s
+                      OR n.first_new_member_time >= %s
+                  )
+            ), renewal_events AS (
+                SELECT member_id FROM explicit_renewal_events
+                UNION
+                SELECT member_id FROM starting_date_events
+            )
+            SELECT member_id FROM renewal_events
+        ) AS distinct_renewed_members
+        """,
+        (
+            month_start, next_month_start,
+            month_start, next_month_start,
+            month_start, next_month_start,
+            month_start, next_month_start,
+        ),
+        one=True,
+    )
+    return int(result['count']) if result else 0
 
 
 # === Rest of functions (as they are, because they're excellent) ===
@@ -1458,8 +1602,8 @@ def log_renewal(member_id, package_name, renewal_date, fees, edited_by=None):
                 return False
 
         query_db('''
-            INSERT INTO renewal_logs (member_id, package_name, renewal_date, fees, edited_by)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO renewal_logs (member_id, package_name, renewal_date, renewal_time, fees, edited_by)
+            VALUES (%s, %s, %s, CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo', %s, %s)
         ''', (member_id, package_name, renewal_date, fees, edited_by), commit=True)
         return True
     except Exception as e:
@@ -1502,20 +1646,32 @@ def get_daily_totals():
 
 
 def get_monthly_total(year=None, month=None):
-    """Get total income for a specific month"""
+    """Get subscription revenue by invoice creation time in Cairo.
+
+    A single invoice is the revenue source for each new-member or renewal
+    operation.  This deliberately does not add renewal_logs, which would
+    double-count renewals that have both records.
+    """
     try:
-        from datetime import datetime
         if not year or not month:
-            now = datetime.now()
+            now = get_cairo_now()
             year = now.year
             month = now.month
 
+        month_start = datetime(int(year), int(month), 1)
+        if int(month) == 12:
+            next_month_start = datetime(int(year) + 1, 1, 1)
+        else:
+            next_month_start = datetime(int(year), int(month) + 1, 1)
+
         result = query_db('''
-            SELECT COALESCE(SUM(fees), 0) as total
-            FROM renewal_logs
-            WHERE EXTRACT(YEAR FROM renewal_date) = %s
-            AND EXTRACT(MONTH FROM renewal_date) = %s
-        ''', (year, month), one=True)
+            SELECT COALESCE(SUM(amount), 0) as total
+            FROM invoices
+            WHERE invoice_type IN ('new_member', 'renewal')
+              AND invoice_time IS NOT NULL
+              AND invoice_time >= %s
+              AND invoice_time < %s
+        ''', (month_start, next_month_start), one=True)
 
         if result:
             total = result.get('total')
@@ -1556,13 +1712,16 @@ def generate_invoice_number():
 def create_invoice(member_id, member_name, invoice_type, package_name=None, amount=0, created_by=None, notes=None):
     """Create a new invoice"""
     try:
-        from datetime import datetime
         invoice_number = generate_invoice_number()
-        invoice_date = datetime.now().date()
+        invoice_date = get_cairo_date()
 
         result = query_db('''
-            INSERT INTO invoices (invoice_number, member_id, member_name, invoice_type, package_name, amount, invoice_date, created_by, notes)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO invoices (
+                invoice_number, member_id, member_name, invoice_type,
+                package_name, amount, invoice_date, invoice_time, created_by, notes
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s,
+                    CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo', %s, %s)
             RETURNING id
         ''', (invoice_number, member_id, member_name, invoice_type, package_name, amount, invoice_date, created_by, notes), commit=True, one=True)
 

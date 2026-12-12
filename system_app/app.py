@@ -538,7 +538,11 @@ def handle_csrf_error(e):
         ), 400
     return redirect(request.url or url_for('index'))
 
-from .func import calculate_age, calculate_end_date, membership_fees, compare_dates, calculate_invitations, get_cairo_date, get_cairo_now, validate_national_id
+from .func import (
+    calculate_age, calculate_end_date, membership_fees, membership_duration_months,
+    compare_dates, calculate_invitations, get_cairo_date, get_cairo_now,
+    validate_national_id
+)
 from .queries import (
     DATABASE_URL, create_table, query_db, check_name_exists, check_id_exists,
     add_member, get_member, update_member, delete_member,
@@ -550,6 +554,7 @@ from .queries import (
     add_staff_purchase, get_staff_purchases, get_staff_statistics,
     log_renewal, get_renewal_logs, get_daily_totals, get_monthly_total,
     create_invoice, get_invoice, get_invoice_by_number, get_all_invoices,
+    get_active_members_count, get_new_members_count, get_renewed_members_count,
     get_attendance_backup_runs, record_attendance_transaction,
     process_offline_attendance_operations,
 )
@@ -984,41 +989,26 @@ def get_common_template_context():
             current_month = today.month
             current_year = today.year
             current_month_start = datetime(current_year, current_month, 1)
+            next_month_start = (
+                datetime(current_year + 1, 1, 1)
+                if current_month == 12
+                else datetime(current_year, current_month + 1, 1)
+            )
             
-            # New members this month
-            new_members_count = get_cached('new_members_count', timeout=300)
-            if new_members_count is None:
-                month_name = today.strftime('%B')
-                month_num_str = f'{current_month:02d}'
-                year_str = str(current_year)
-                year_month_pattern = f'{current_year}-{month_num_str}'
-                
-                new_res = query_db("""
-                    SELECT COUNT(*) as count FROM members 
-                    WHERE actual_starting_date IS NOT NULL AND actual_starting_date != ''
-                    AND (
-                        (LENGTH(TRIM(actual_starting_date)) >= 10 
-                         AND SUBSTRING(TRIM(actual_starting_date), 1, 7) = %s)
-                        OR (actual_starting_date LIKE %s)
-                        OR (actual_starting_date LIKE %s)
-                        OR (actual_starting_date ILIKE %s AND actual_starting_date ILIKE %s)
-                    )
-                """, (year_month_pattern, f'{year_month_pattern}-%', f'%,{month_num_str},{year_str}%', f'%{month_name}%', f'%{year_str}%'), one=True)
-                new_members_count = new_res['count'] if new_res else 0
-                set_cached('new_members_count', new_members_count, timeout=300)
+            # New members this month are based on the first new-member invoice
+            # timestamp, not the user-entered membership start date.  This is
+            # deliberately uncached so a successful add/CRM conversion is
+            # visible on the next dashboard request.
+            new_members_count = get_new_members_count(current_year, current_month)
             context['new_members_count'] = new_members_count
                 
-            # Updated members this month
-            updated_count = get_cached('updated_members_count', timeout=300)
-            if updated_count is None:
-                upd_res = query_db("""
-                    SELECT COUNT(DISTINCT member_id) as count FROM member_logs 
-                    WHERE field_name = 'starting_date' 
-                    AND edit_time >= %s
-                """, (current_month_start,), one=True)
-                updated_count = upd_res['count'] if upd_res else 0
-                set_cached('updated_members_count', updated_count, timeout=300)
-            context['updated_starting_date_count'] = updated_count
+            # Renewed members are the distinct existing members represented by
+            # a renewal invoice, renewal log, or starting-date edit this month.
+            # Read directly so a completed operation is visible immediately;
+            # the helper also excludes first-time registrations.
+            context['updated_starting_date_count'] = get_renewed_members_count(
+                current_year, current_month
+            )
         except Exception as e:
             app.logger.error(f"Context Helper: Error calculating monthly stats: {e}")
 
@@ -1073,20 +1063,11 @@ def get_common_template_context():
         except Exception as e:
             app.logger.error(f"Context Helper: Error getting expiring counts: {e}")
         
-        # 5. Get total active members
+        # 5. Get total active members from the shared, uncached definition.
+        # This must reflect a successful add/renewal immediately; the other
+        # dashboard statistics retain their existing cache behavior.
         try:
-            total_active = get_cached('total_active_members', timeout=300)
-            if total_active is None:
-                active_result = query_db("""
-                    SELECT COUNT(*) as count FROM members 
-                    WHERE end_date IS NOT NULL 
-                    AND end_date != ''
-                    AND LENGTH(TRIM(end_date)) >= 10
-                    AND SUBSTRING(TRIM(end_date), 1, 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-                    AND CAST(SUBSTRING(TRIM(end_date), 1, 10) AS DATE) >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo')::DATE
-                """, one=True)
-                total_active = active_result['count'] if active_result else 0
-                set_cached('total_active_members', total_active, timeout=300)
+            total_active = get_active_members_count(today)
             context['total_active_members'] = total_active
             context['active_count'] = total_active
         except Exception as e:
@@ -1136,11 +1117,14 @@ def get_common_template_context():
             if revenue_by_package is None:
                 package_revenue = query_db("""
                     SELECT 
-                        package_name, COUNT(*) as count, SUM(fees) as total_revenue
-                    FROM renewal_logs
-                    WHERE EXTRACT(YEAR FROM renewal_date) = %s AND EXTRACT(MONTH FROM renewal_date) = %s
+                        package_name, COUNT(*) as count, SUM(amount) as total_revenue
+                    FROM invoices
+                    WHERE invoice_type IN ('new_member', 'renewal')
+                      AND invoice_time IS NOT NULL
+                      AND invoice_time >= %s
+                      AND invoice_time < %s
                     GROUP BY package_name ORDER BY total_revenue DESC LIMIT 5
-                """, (current_year, current_month))
+                """, (current_month_start, next_month_start))
                 revenue_by_package = package_revenue or []
                 set_cached('revenue_by_package', revenue_by_package, timeout=300)
             context['revenue_by_package'] = revenue_by_package
@@ -1556,6 +1540,13 @@ def set_cached(key, value, timeout=300):
     """Set cached value with timeout"""
     _cache[key] = value
     _cache_timeout[key] = datetime.now() + timedelta(seconds=timeout)
+
+
+def invalidate_revenue_cache():
+    """Drop revenue values after a successful subscription operation."""
+    for key in ('revenue_this_month', 'revenue_last_month', 'revenue_by_package'):
+        _cache.pop(key, None)
+        _cache_timeout.pop(key, None)
 
 
 @app.route('/manifest.webmanifest')
@@ -2190,29 +2181,11 @@ def add_member_route():
         member_starting_date = request.form.get("member_starting_date", "").strip()
 
         user_input = request.form.get("member_membership_packages", "").strip()
-        numeric_value, unit = ("", "")
         package_to_save = user_input  # Save original format
-        numeric_for_date = ""  # For date calculation
-        
-        if user_input:
-            parts = user_input.split(maxsplit=1)
-            numeric_value = parts[0]
-            unit = parts[1].lower() if len(parts) > 1 else ""
-            
-            # Handle "1 year" -> convert to "12" months for date calculation only
-            # But keep original format for saving in database
-            numeric_for_date = numeric_value
-            if unit and 'year' in unit:
-                try:
-                    num_years = int(numeric_value)
-                    numeric_for_date = str(num_years * 12)  # Convert years to months for date calc
-                except (ValueError, TypeError):
-                    numeric_for_date = numeric_value
-        else:
-            numeric_for_date = ""
+        duration_months = membership_duration_months(user_input)
 
         # --- Calculations ---
-        member_end_date = calculate_end_date(member_starting_date, numeric_for_date) or ""
+        member_end_date = calculate_end_date(member_starting_date, str(duration_months)) if duration_months else ""
         member_membership_fees = membership_fees(user_input)
         member_membership_status = compare_dates(member_end_date) or "Unknown"
         member_invitations = calculate_invitations(user_input)
@@ -2266,7 +2239,7 @@ def add_member_route():
             'actual_starting_date': member_actual_starting_date,
             'starting_date': member_starting_date,
             'end_date': member_end_date,
-            'membership_packages': f"{numeric_value} {unit}",
+            'membership_packages': package_to_save,
             'membership_fees': member_membership_fees,
             'membership_status': member_membership_status,
             'invitations': member_invitations
@@ -2275,7 +2248,7 @@ def add_member_route():
                   action_data=member_data, performed_by=username)
         
         # Create invoice for new member
-        package_name = f"{numeric_value} {unit}".strip()
+        package_name = package_to_save
         create_invoice(
             member_id=added_id,
             member_name=member_name,
@@ -2285,6 +2258,7 @@ def add_member_route():
             created_by=username,
             notes=f'New member registration - {package_name}'
         )
+        invalidate_revenue_cache()
 
         # --- Format date ---
         formatted_date = ""
@@ -2351,16 +2325,8 @@ def all_members():
         today = get_cairo_date()
         today_str = today.strftime('%Y-%m-%d')
         
-        # Get active count - based on end_date >= today
-        active_count_result = query_db("""
-            SELECT COUNT(*) as count FROM members 
-            WHERE end_date IS NOT NULL 
-            AND end_date != ''
-            AND LENGTH(TRIM(end_date)) >= 10
-            AND SUBSTRING(TRIM(end_date), 1, 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-            AND CAST(SUBSTRING(TRIM(end_date), 1, 10) AS DATE) >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo')::DATE
-        """, one=True)
-        active_count = active_count_result['count'] if active_count_result else 0
+        # Use the same active-members definition as the dashboard.
+        active_count = get_active_members_count(today)
         
         # Get expired count - based on end_date < today OR end_date is NULL/empty/invalid
         expired_count_result = query_db("""
@@ -2529,16 +2495,8 @@ def filtered_members():
         today = get_cairo_date()
         today_str = today.strftime('%Y-%m-%d')
         
-        # Get active count - based on end_date >= today
-        active_count_result = query_db("""
-            SELECT COUNT(*) as count FROM members 
-            WHERE end_date IS NOT NULL 
-            AND end_date != ''
-            AND LENGTH(TRIM(end_date)) >= 10
-            AND SUBSTRING(TRIM(end_date), 1, 10) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-            AND CAST(SUBSTRING(TRIM(end_date), 1, 10) AS DATE) >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo')::DATE
-        """, one=True)
-        active_count = active_count_result['count'] if active_count_result else 0
+        # Use the same active-members definition as the dashboard.
+        active_count = get_active_members_count(today)
         
         # Get expired count - based on end_date < today OR end_date is NULL/empty/invalid
         expired_count_result = query_db("""
@@ -2915,29 +2873,10 @@ def edit_member(member_id):
             # actual_starting_date is not editable - will be set from database later
             starting_date = request.form.get("edit_starting_date", "")
             user_input = request.form.get("edit_membership_packages", "")
-            numeric_value, unit = ("", "")
             package_to_save = user_input  # Save original format
-            numeric_for_date = ""  # For date calculation
+            duration_months = membership_duration_months(user_input)
             
-            if user_input:
-                try:
-                    parts = user_input.split(maxsplit=1)
-                    numeric_value = parts[0]
-                    unit = parts[1].lower() if len(parts) > 1 else ""
-                    
-                    # Handle "1 year" -> convert to "12" months for date calculation only
-                    # But keep original format for saving in database
-                    numeric_for_date = numeric_value
-                    if unit and 'year' in unit:
-                        try:
-                            num_years = int(numeric_value)
-                            numeric_for_date = str(num_years * 12)  # Convert years to months for date calc
-                        except (ValueError, TypeError):
-                            numeric_for_date = numeric_value
-                except:
-                    numeric_for_date = numeric_value if numeric_value else ""
-            
-            end_date = calculate_end_date(starting_date, numeric_for_date) or ""
+            end_date = calculate_end_date(starting_date, str(duration_months)) if duration_months else ""
             fees = membership_fees(user_input)
             status = compare_dates(end_date) or "Unknown"
             invitations = calculate_invitations(user_input)
@@ -3003,7 +2942,7 @@ def edit_member(member_id):
                             should_reset_freeze = True
                             
                             # Log the renewal
-                            package_name = f"{numeric_value} {unit}".strip()
+                            package_name = package_to_save
                             if package_name:
                                 log_renewal(
                                     member_id=member_id,
@@ -3085,7 +3024,7 @@ def edit_member(member_id):
                 
                 # Check if invitations need to be recalculated (if package changed or reactivating)
                 old_package = old_member_dict.get('membership_packages', '').strip()
-                new_package = f"{numeric_value} {unit}".strip()
+                new_package = package_to_save
                 old_invitations = old_member_dict.get('invitations', 0) or 0
                 
                 if should_reset_freeze and old_invitations != invitations:
@@ -3093,6 +3032,7 @@ def edit_member(member_id):
                     reset_messages.append("Invitations recalculated")
                 
                 update_member(member_id, **update_params)
+                invalidate_revenue_cache()
                 
                 # Show appropriate success message
                 if reset_messages:
@@ -4454,7 +4394,7 @@ def renewal_log():
         daily_totals = get_daily_totals() or []
         
         # Get current month total
-        now = datetime.now()
+        now = get_cairo_now()
         monthly_total = get_monthly_total(now.year, now.month)
         
         # Calculate total membership (all time)

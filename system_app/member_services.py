@@ -1,7 +1,8 @@
 import datetime
 from psycopg2.extras import Json
 from system_app.func import (
-    calculate_age, calculate_end_date, membership_fees,
+    calculate_age, calculate_end_date, membership_fees, resolve_membership_fees,
+    membership_duration_months, get_cairo_date,
     compare_dates, calculate_invitations, validate_national_id
 )
 
@@ -74,25 +75,9 @@ def create_member_in_transaction(cur, data, actor_username='Unknown'):
     if not package:
         raise ValueError("Membership package is required!")
 
-    # Parse package duration
-    numeric_value, unit = ("", "")
-    numeric_for_date = ""
-    if package:
-        parts = package.split(maxsplit=1)
-        numeric_value = parts[0]
-        unit = parts[1].lower() if len(parts) > 1 else ""
-        numeric_for_date = numeric_value
-        if unit and 'year' in unit:
-            try:
-                num_years = int(numeric_value)
-                numeric_for_date = str(num_years * 12)
-            except Exception:
-                pass
-
-    end_date = calculate_end_date(starting_date, numeric_for_date) or ""
-    fees = data.get('membership_fees')
-    if fees is None:
-        fees = membership_fees(package)
+    duration_months = membership_duration_months(package)
+    end_date = calculate_end_date(starting_date, str(duration_months)) if duration_months else ""
+    fees = resolve_membership_fees(package, data.get('membership_fees'))
     status = compare_dates(end_date) or "Unknown"
     invitations = calculate_invitations(package)
     comment = data.get('comment')
@@ -137,12 +122,13 @@ def create_member_in_transaction(cur, data, actor_username='Unknown'):
 
     # Create Invoice
     invoice_number = generate_invoice_number_in_transaction(cur)
-    invoice_date = datetime.date.today()
+    invoice_date = get_cairo_date()
     query_invoice = """
         INSERT INTO invoices (
             invoice_number, member_id, member_name, invoice_type,
-            package_name, amount, invoice_date, created_by, notes
-        ) VALUES (%s, %s, %s, 'new_member', %s, %s, %s, %s, %s)
+            package_name, amount, invoice_date, invoice_time, created_by, notes
+        ) VALUES (%s, %s, %s, 'new_member', %s, %s, %s,
+                  CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo', %s, %s)
         RETURNING id;
     """
     invoice_notes = f"New member registration - {package}"
@@ -168,26 +154,10 @@ def renew_member_in_transaction(cur, member_id, data, actor_username='Unknown'):
     # Values from renewal inputs
     starting_date = data.get('starting_date', old_member.get('starting_date'))
     package = data.get('membership_packages', old_member.get('membership_packages', '')).strip()
-    fees = data.get('membership_fees')
-    if fees is None:
-        fees = membership_fees(package)
+    fees = resolve_membership_fees(package, data.get('membership_fees'))
 
-    # Parse package duration
-    numeric_value, unit = ("", "")
-    numeric_for_date = ""
-    if package:
-        parts = package.split(maxsplit=1)
-        numeric_value = parts[0]
-        unit = parts[1].lower() if len(parts) > 1 else ""
-        numeric_for_date = numeric_value
-        if unit and 'year' in unit:
-            try:
-                num_years = int(numeric_value)
-                numeric_for_date = str(num_years * 12)
-            except Exception:
-                pass
-
-    end_date = calculate_end_date(starting_date, numeric_for_date) or ""
+    duration_months = membership_duration_months(package)
+    end_date = calculate_end_date(starting_date, str(duration_months)) if duration_months else ""
     status = compare_dates(end_date) or "Unknown"
     invitations = calculate_invitations(package)
 
@@ -207,19 +177,20 @@ def renew_member_in_transaction(cur, member_id, data, actor_username='Unknown'):
 
     # 3. Log the renewal log
     query_renewal_log = """
-        INSERT INTO renewal_logs (member_id, package_name, renewal_date, fees, edited_by)
-        VALUES (%s, %s, %s, %s, %s);
+        INSERT INTO renewal_logs (member_id, package_name, renewal_date, renewal_time, fees, edited_by)
+        VALUES (%s, %s, %s, CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo', %s, %s);
     """
     cur.execute(query_renewal_log, (member_id, package, starting_date, fees, actor_username))
 
     # 4. Generate invoice
     invoice_number = generate_invoice_number_in_transaction(cur)
-    invoice_date = datetime.date.today()
+    invoice_date = get_cairo_date()
     query_invoice = """
         INSERT INTO invoices (
             invoice_number, member_id, member_name, invoice_type,
-            package_name, amount, invoice_date, created_by, notes
-        ) VALUES (%s, %s, %s, 'renewal', %s, %s, %s, %s, %s)
+            package_name, amount, invoice_date, invoice_time, created_by, notes
+        ) VALUES (%s, %s, %s, 'renewal', %s, %s, %s,
+                  CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Cairo', %s, %s)
         RETURNING id;
     """
     invoice_notes = f"Membership renewal - {package}"

@@ -1609,6 +1609,8 @@
                             <option value="4 Months">
                             <option value="6 Months">
                             <option value="12 Months">
+                            <option value="14 Months - 2900 EGP" label="سنة – 14 شهر – 2,900 جنيه">
+                            <option value="14 Months - 3500 EGP" label="سنة – 14 شهر – 3,500 جنيه">
                         </datalist>
 
                         <button type="submit">{{ t.add_member }}</button>
@@ -1635,7 +1637,7 @@
                     </div>
                     <div class="stat-item revenue-stat">
                         <div class="stat-item-label">Revenue This Month</div>
-                        <div class="stat-item-value revenue-value">${{ "%.2f"|format(revenue_this_month or 0) }}</div>
+                        <div class="stat-item-value revenue-value">EGP {{ "%.2f"|format(revenue_this_month or 0) }}</div>
                         {% if revenue_growth %}
                         <div class="revenue-growth {% if revenue_growth >= 0 %}positive{% else %}negative{% endif %}">
                             {% if revenue_growth >= 0 %}↑{% else %}↓{% endif %} {{ "%.1f"|format(revenue_growth|abs) }}%
@@ -1694,7 +1696,7 @@
                         <div class="package-name">{{ package.package_name or 'Unknown' }}</div>
                         <div class="package-stats">
                             <span class="package-count">{{ package.count }} sales</span>
-                            <span class="package-revenue">${{ "%.2f"|format(package.total_revenue or 0) }}</span>
+                            <span class="package-revenue">EGP {{ "%.2f"|format(package.total_revenue or 0) }}</span>
                         </div>
                     </div>
                     {% endfor %}
